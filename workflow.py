@@ -1,9 +1,9 @@
+import json
 import time
 import logging
 from typing import Callable, Optional, Type, TypeVar, List, Dict
 from pydantic import BaseModel, Field
-from google import genai
-from google.genai import types
+from groq import Groq
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -82,7 +82,7 @@ class WorkflowContext(BaseModel):
 
 
 # ==========================================
-# 2. Multi-Stage AI Workflow Engine
+# 2. Multi-Stage AI Workflow Engine (Groq)
 # ==========================================
 
 class WorkflowStageError(Exception):
@@ -91,8 +91,8 @@ class WorkflowStageError(Exception):
 
 
 class StudyPackWorkflow:
-    def __init__(self, api_key: str, model_id: str = "gemini-2.5-flash", max_retries: int = 2):
-        self.client = genai.Client(api_key=api_key)
+    def __init__(self, api_key: str, model_id: str = "llama-3.3-70b-versatile", max_retries: int = 2):
+        self.client = Groq(api_key=api_key)
         self.model_id = model_id
         self.max_retries = max_retries
 
@@ -103,23 +103,32 @@ class StudyPackWorkflow:
         prompt: str,
         response_schema: Type[T],
     ) -> T:
-        """Executes an LLM call enforcing Pydantic structured output with retry logic."""
+        """Executes a Groq LLM call enforcing Pydantic JSON validation with retry logic."""
+        schema_json = json.dumps(response_schema.model_json_schema(), indent=2)
+        enforced_system_prompt = (
+            f"{system_instruction}\n\n"
+            "CRITICAL OUTPUT RULES:\n"
+            "1. Respond ONLY with a valid JSON object matching the schema below.\n"
+            "2. Do not include markdown fences, comments, or extra keys.\n"
+            f"JSON Schema:\n{schema_json}"
+        )
+
         last_error = None
         for attempt in range(1, self.max_retries + 2):
             try:
-                response = self.client.models.generate_content(
+                completion = self.client.chat.completions.create(
                     model=self.model_id,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        system_instruction=system_instruction,
-                        response_mime_type="application/json",
-                        response_schema=response_schema,
-                        temperature=0.4,
-                    ),
+                    messages=[
+                        {"role": "system", "content": enforced_system_prompt},
+                        {"role": "user", "content": prompt},
+                    ],
+                    response_format={"type": "json_object"},
+                    temperature=0.3,
                 )
-                if not response.parsed:
-                    raise ValueError(f"Empty parsed output returned for stage '{stage_name}'.")
-                return response.parsed
+                raw_json = completion.choices[0].message.content
+                if not raw_json:
+                    raise ValueError(f"Empty JSON returned for stage '{stage_name}'.")
+                return response_schema.model_validate_json(raw_json)
             except Exception as e:
                 last_error = e
                 logger.warning(f"[{stage_name}] Attempt {attempt} failed: {e}")
